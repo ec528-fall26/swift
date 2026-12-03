@@ -160,6 +160,12 @@ Performing a detailed analysis, file write includes *one* save per case, so we c
 6-7ms overhead. Node join and leave consist of *three* writes per case, and the test reveals an around 20ms overhead,
 around three times of the simple file write.
 
+### Durability?
+
+The current ring saving on Swift Light are atomic but not durable; if a crash happens mid-save, half of the ring needs to
+be restored on reboot, and for Swift, it's the entire ring. Introducing chunking, persisting to disk multiple times improves
+durability, but it significantly increases the saving overhead.
+
 ### Parallelism testing
 
 This experiment measures Swift Light's node join/leave process under load. The graph below shows the average **unit**
@@ -167,11 +173,20 @@ saving time in different modes for 30 cases.
 
 <img src="Pictures/exp6-ring-saves-per-write.png" width="600">
 
-This test measures the time consumed by just the saving process, other processes, such as TCP handshake and HTTP overhead,
-are removed to reflect a more accurate result. Comparing the non atomic saving and the atomic saving without parallelism,
+This test measures the time consumed by just the saving process, which excludes network latency, such as TCP handshake and HTTP overhead,
+to reflect a more accurate result. Comparing the non atomic saving and the atomic saving without parallelism,
 the ~20ms atomic overhead is still reflected in the result. Atomic saving with parallelism, however, achieves the
 optimization it was designed for: because the temp-file write overlaps the data migration, the atomic overhead is hidden
 and the atomic mode lands at or below the non-atomic save time.
 
-### Conclusion
- <TODO: summarize the testing result and claims>
+### For Swift community contributors
+
+Future contributors can improve ring save durability by persisting the ring to disk after every 1/2 or 1/3 of the ring has
+completed migration, so a crash loses at most one segment of progress instead of the whole rebalance; persisting after every
+1/2 of the ring is Swift Light's current design. They can also introduce parallelism during ring saving, overlapping the
+temp-file write with data migration, to further improve throughput.
+
+---
+
+Swift Light is an open-source course project for testing and learning purposes, and for all the details about it, check out
+[https://github.com/ec528-fall26/swift](https://github.com/ec528-fall26/swift).
