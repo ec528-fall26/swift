@@ -154,4 +154,24 @@ The first performance testing set consists of a series of data IO, testing the a
 <img src="Pictures/exp0-optimized.png" width="600">
 
 On a high level, atomic saving performs consistently worse than direct file write. File delete pair is not statistically
-significant since 
+significant since the process is identical across two modes. Note that the parallelism optimization for node join/leave
+is bypassed by running the test on an empty cluster, so no object copy during the node join/leave process.  
+Performing a detailed analysis, file write includes *one* save per case, so we can infer that an atomic saving introduces a
+6-7ms overhead. Node join and leave consist of *three* writes per case, and the test reveals an around 20ms overhead,
+around three times of the simple file write.
+
+### Parallelism testing
+
+This experiment measures Swift Light's node join/leave process under load. The graph below shows the average **unit**
+saving time in different modes for 30 cases.
+
+<img src="Pictures/exp6-ring-saves-per-write.png" width="600">
+
+This test measures the time consumed by just the saving process, other processes, such as TCP handshake and HTTP overhead,
+are removed to reflect a more accurate result. Comparing the non atomic saving and the atomic saving without parallelism,
+the ~20ms atomic overhead is still reflected in the result. Atomic saving with parallelism, however, achieves the
+optimization it was designed for: because the temp-file write overlaps the data migration, the atomic overhead is hidden
+and the atomic mode lands at or below the non-atomic save time.
+
+### Conclusion
+ <TODO: summarize the testing result and claims>
