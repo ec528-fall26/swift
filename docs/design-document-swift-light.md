@@ -40,8 +40,12 @@ replica is down. If the quorum is never reached, the command fails.
 
 When adding/removing a node to/from the cluster, a new version of the ring, marking the complete state, is generated.
 It's then persisted to disk so that on reboot, this information is not lost. The actual ring then gradually moves
-toward that completed version by updating 1 vnode at a time. Along with the ring update, actual data transfer happens
-in background as well. 
+toward that completed version by updating half of the ring at a time. Along with the ring update, actual data transfer happens
+in background as well.  
+Attempting to reduce the atomic overhead, Swift Light introduces parallelism to the ring saving process. Temp file is
+created in parallel with the data migration process, and rename happens after all data transfer.
+
+<img src="Pictures/exp6-ring-save-optimization.png" width="600">
 
 ### Atomic save
 

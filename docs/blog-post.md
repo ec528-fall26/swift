@@ -87,7 +87,71 @@ deleted on reboot.
 
 Having the atomicity patch and unit tests varifying that our fix is working properly, the team needs to varify one last
 thing: how does our fix perform? Swift is a highly available file system, so if the patch introduces a large overhead,
-it will be a direct contradiction to the design principle of availability. 
+it will be a direct contradiction to the design principle of availability. To better evalutate the atomicity performance
+and facilitate learning, the team constructed Swift Light, a three-tier object store laid out the way upstream Swift is: a client, a proxy
+tier, and a set of storage nodes, with no metadata master anywhere in the path. Placement comes
+from a consistent-hashing ring that every proxy holds a copy of.
+For each object the ring yields an ordered list of servers that may
+hold it: the primary first, then the remaining replicas, then a set of substitutes further down
+the list. A client asks the proxy for that list, then talks to the storage nodes directly.
 
-## Results and accommodations
+<img src="Pictures/swift-light-architecture-actual.png" width="1000">
 
+### Read in Swift Light
+
+A read begins with the proxy, which maps the object's key to its fan from the ring. The client
+takes that list and reads from the primary (`fan[0]`) first; only if the primary is unreachable or
+does not hold the key does it move on, trying the secondaries and then the handoff servers in
+turn. Whenever a server other than the primary supplies the object, the client notes the fallback
+so the caller can distinguish a normal read from one that is still catching up.
+
+<img src="Pictures/swift-light-read-path.png" width="600">
+
+### Write in Swift Light
+
+A write also starts with the same proxy lookup, but then fans out: the client sends the change to
+the whole replica set at once and counts the servers that durably accepted it.
+If the replica set comes up short because a replica is down, the handoff servers further down the fan are tried
+in order until the quorum is met -- the sloppy quorum -- and a write still succeeds while a
+replica is down. If the quorum is never reached, the command fails.
+
+<img src="Pictures/swift-light-write-path.png" width="600">
+
+### Adding/Removing a node to/from the cluster
+
+When adding/removing a node to/from the cluster, a new version of the ring, marking the complete state, is generated.
+It's then persisted to disk so that on reboot, this information is not lost. The actual ring then gradually moves
+toward that completed version by updating half of the ring at a time. Along with the ring update, actual data transfer happens
+in background as well.  
+Attempting to reduce the atomic overhead, Swift Light introduces parallelism to the ring saving process. Temp file is
+created in parallel with the data migration process, and rename happens after all data transfer.
+
+<img src="Pictures/exp6-ring-save-optimization.png" width="600">
+
+The team did not include this mechanism in the Swift bug fix patch, but the team verified that this technique can improve the
+ring save performance to some extent (details in the following section). Future contributors working on performance optimization
+can consider extending this parallel-save approach to the upstream Swift ring builder. Doing so would align with Swift's design
+principle of availability.
+
+### Atomicity
+
+Swift Light runs in two modes: atomic mode and non-atomic mode. In atomic mode, both the ring write
+and the file write are atomic, so a crash mid-update leaves the previous ring and object state intact.
+Delete is not atomic across the replica set. Delete is non-atomic in both mode. Because the two modes
+differ only in these durability guarantees, running the same workload in both and comparing throughput
+and latency isolates the overhead of atomicity and evaluates its performance cost directly.
+
+## Results
+
+### Atomic saving overhead testing
+
+The first performance testing set consists of a series of data IO, testing the atomic saving overhead.
+- 4000 file write
+- 4000 file delete
+- 1000 node join
+- 1000 node leave
+
+<img src="Pictures/exp0-optimized.png" width="600">
+
+On a high level, atomic saving performs consistently worse than direct file write. File delete pair is not statistically
+significant since 
