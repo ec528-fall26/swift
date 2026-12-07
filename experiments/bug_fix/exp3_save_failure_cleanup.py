@@ -3,7 +3,7 @@
 
 Claim
 -----
-Serialization, explicit flush, file-fsync, and replacement errors leave the
+Serialization, explicit flush, file-fsync, stat, chmod, and replacement errors leave the
 previous builder unchanged and loadable, remove this attempt's temporary file,
 and propagate the error. A failed first save restores an unpersisted builder ID.
 This tests caught exceptions, not SIGKILL cleanup, concurrency, or composites.
@@ -60,12 +60,22 @@ class TestSaveFailureCleanup(BuilderCase):
 
         def fail(*args, **kwargs):
             injected.append(stage)
+            if stage in ('stat', 'chmod'):
+                raise PermissionError(message)
             raise OSError(message)
+
+        real_stat = os.stat
+
+        def stat_target(path, *args, **kwargs):
+            if path == str(self.path):
+                fail()
+            return real_stat(path, *args, **kwargs)
 
         def partial_dump(obj, handle, protocol=2):
             payload = pickle.dumps(obj, protocol=protocol)
             handle.write(payload[:len(payload) // 2])
             handle.flush()
+            self.assert_previous()
             fail()
 
         def observed_temporary(*args, **kwargs):
@@ -81,6 +91,10 @@ class TestSaveFailureCleanup(BuilderCase):
                                       observed_temporary, create=True)
         elif stage == 'file_fsync':
             patch = mock.patch.object(os, 'fsync', fail)
+        elif stage == 'stat':
+            patch = mock.patch.object(os, 'stat', stat_target)
+        elif stage == 'chmod':
+            patch = mock.patch.object(os, 'chmod', fail)
         else:
             # Swift's renamer may retry os.rename. Both attempts must fail.
             patch = mock.patch.object(os, 'rename', fail)
@@ -102,6 +116,12 @@ class TestSaveFailureCleanup(BuilderCase):
     def test_file_fsync_failure(self):
         self.check_failure('file_fsync')
 
+    def test_save_chmod_failure(self):
+        self.check_failure('chmod')
+
+    def test_save_stat_failure(self):
+        self.check_failure('stat')
+
     def test_replacement_failure(self):
         self.check_failure('replacement')
 
@@ -119,6 +139,42 @@ class TestSaveFailureCleanup(BuilderCase):
         self.assertFalse(path.exists())
         self.assertEqual(before_files, set(self.path.parent.iterdir()))
         self.assert_previous()
+
+    def test_save_cleanup_failure_keeps_original_error(self):
+        rb = self.builder
+        builder_file = str(self.path)
+        rb.version += 1
+        unlinked = []
+
+        def failing_unlink(path, *args, **kwargs):
+            unlinked.append(path)
+            raise OSError('injected unlink failure')
+
+        with mock.patch('os.fsync',
+                        side_effect=OSError('injected fsync failure')), \
+                mock.patch('os.unlink', failing_unlink):
+            with self.assertRaises(OSError) as cm:
+                rb.save(builder_file)
+        self.assertEqual('injected fsync failure', str(cm.exception))
+        self.assertEqual(1, len(unlinked))
+        self.assert_previous()
+        # Cleanup could not run, so only that attempt's file remains.
+        self.assertEqual(
+            sorted([self.path.name, os.path.basename(unlinked[0])]),
+            sorted(os.listdir(self.path.parent)))
+
+    def test_save_retry_after_failure(self):
+        self.builder.version += 1
+        with mock.patch.object(self.module, 'renamer',
+                               side_effect=OSError('rename failed')):
+            with self.assertRaisesRegex(OSError, 'rename failed'):
+                self.builder.save(str(self.path))
+        self.assert_previous()
+        self.builder.save(str(self.path))
+        loaded = self.module.RingBuilder.load(str(self.path))
+        self.assertEqual(dict(self.previous, version=self.builder.version),
+                         loaded.to_dict())
+        self.assertEqual([self.path], list(self.path.parent.iterdir()))
 
 
 if __name__ == '__main__':

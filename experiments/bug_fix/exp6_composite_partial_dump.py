@@ -67,6 +67,7 @@ class TestCompositePartialDump(CompositeCase):
             payload = json.dumps(obj, **kwargs)
             handle.write(payload[:len(payload) // 2])
             handle.flush()
+            self.assert_previous()
             injected.append('serialization')
             raise OSError('simulated failure during dump')
 

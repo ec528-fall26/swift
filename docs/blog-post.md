@@ -1,6 +1,6 @@
 # Never Lose a Ring: Making Swift's Ring Saves Atomic, and Building a Test Bench to Prove It
 
-Hank Wang, Abdoul Abdou, Bowen Tan, Aiden Chen  
+Hank Wang, Abdoul Abdou, Bowen Tan, Jiabao Chen  
 Mentor: Andressa Cabistani — Red Hat  
 Boston University EC528 Cloud Computing
 
@@ -10,7 +10,120 @@ Boston University EC528 Cloud Computing
 
 ## Bug reproduction and fix
 
+What happens if Swift runs out of disk space halfway through saving a ring builder? Say we just
+added a storage node and are saving the updated builder. We would expect to lose the latest
+change and have to add the node again. What surprised us was that we could also lose the
+builder we had before adding the node.
+
+Swift uses a ring to determine where to store the replicas of an object. The builder file keeps
+the information needed to make changes to that ring, including the devices, their weights and
+the current partition assignments. Losing the builder file does not immediately stop the cluster
+from serving objects, but it makes the next rebalance difficult.
+
+We traced the problem to two lines in `RingBuilder.save()`:
+
+```python
+with open(builder_file, 'wb') as f:
+    pickle.dump(self.to_dict(), f, protocol=2)
+```
+
+Opening the file in `'wb'` mode clears its contents before `pickle.dump()` writes the first byte.
+To reproduce the bug, we saved a valid builder, made a change, then had `pickle.dump()` write
+only half of the new data before raising an `OSError`. When we tried to load the builder again,
+the old data was gone and the new data was incomplete. We found the same problem in
+`CompositeRingBuilder.save()`, which writes the metadata for a ring composed of multiple
+component rings using JSON.
+
+For both builders, we moved the write to a temporary file in the same directory as the original.
+Once the write finishes, we flush the Python buffer and call `os.fsync()` on the temporary file.
+We then use Swift's `renamer()` to replace the original file in one step and sync the directory.
+Keeping both files on the same filesystem allows the rename to be atomic. A reader opening the
+builder sees either the complete old version or the complete new one.
+
+### Keeping the original file permissions
+
+During review, we ran into another issue. A builder with permissions `0644` could become
+`0600` after a successful save. The contents were correct, but users other than the owner
+could no longer read the file. Since we were replacing the original file, we were also
+replacing its permissions with those of the temporary file.
+
+We updated both builders to read the original file's permission bits and apply them to the
+temporary file before the rename. On the first save, there is no previous file to check.
+If the file exists but we cannot read or apply its permissions, the save stops and the
+original file stays in place.
+
 ## Experiments and unit tests
+
+We repeated the partial write experiment with both builders, interrupting the pickle write
+for `RingBuilder` and the JSON write for `CompositeRingBuilder`. With the fix in place, each
+file matched its original copy byte for byte, both halfway through the write and after the
+error. For the composite builder, we went one step further. We loaded the saved metadata,
+composed the ring again and checked that each partition still mapped to the same devices.
+
+That left us with a question. What if the process is killed before Python gets a chance to
+handle the error? We ran the writer in a separate process and killed it at different points during a save.
+
+| When we killed the writer | What we expected to load |
+| --- | --- |
+| Halfway through writing the temporary file | The previous builder |
+| After flushing the temporary file but before `fsync()` (composite only) | The previous builder |
+| After writing the temporary file, just before the rename | The previous builder |
+| Immediately after the rename | The updated builder |
+
+The rename is the point at which the new version becomes visible. Killing the writer can leave
+a temporary file behind, so we also checked that a later save would still work with that file
+in the directory. These experiments simulate a process stopping while the machine stays on.
+A power failure is a separate case.
+
+### What happens after a failed save?
+
+We added regression tests directly to Swift's unit test suite for both builders. We made
+each step fail in turn, from serialization and flushing to the file `fsync()`, `stat()`,
+`chmod()` and rename. We checked that the original file stayed intact and that a retry
+could install the update. We even forced the temporary file cleanup to fail to make sure
+the caller still received the error that caused the save to fail in the first place.
+
+On the first save, there is no old file to fall back on. We checked that neither builder
+left a partial file behind. Since `RingBuilder` assigns an ID on its first save, we also
+checked that it reset that ID if the write failed. Once saved, the ID had to stay the
+same across subsequent updates.
+
+### What does a reader see?
+
+For both builders, we recorded the order of operations during a successful save. Swift
+had to serialize the data, flush it, sync and close the file, rename it, then sync the
+parent directory. We opened the builder immediately before and after the rename and
+checked that we could load the complete old version followed by the complete new one.
+We also tested what happens when the reader and writer run independently. A reader
+thread loaded the regular builder during 20 saves. For the composite builder, a separate
+process loaded the metadata during 200 saves. Every read had to return a complete version.
+Both tests used a single writer.
+
+We tried saving with a relative path, saving a copy under a new name and saving repeatedly
+to the same path. We checked that the original stayed intact when saving a copy, that
+temporary files did not accumulate and that the pickle and JSON formats stayed compatible.
+
+### Checking file permissions
+
+Suppose a builder starts at `0640`. The owner can read and write it, and the operations
+group can read it. A save that changes the mode to `0600` grants no new access, so our
+original check would have passed. But the group's monitoring job could no longer read
+the builder.
+
+Our revised experiments require an exact match after each of three updates at each of
+five modes (`0600`, `0640`, `0644`, `0660` and `0664`) for both builders. We reload each
+update to check that the version changed. For the regular builder, the ID must stay the same.
+
+For a new file, we compare its permissions with those of a regular file created under
+the same process settings. For example, a `umask` of `0077` rules out all group and
+other access. We test that mask and `0022` and `0277` for the regular builder, and
+`0022` for the composite builder. These checks cover permission bits only. Ownership
+and access control lists are outside their scope.
+
+We submitted the patch for review by the OpenStack Swift community.
+
+The Swift unit tests passed on Zuul. We still wanted to know how much time the extra writes
+and syncs added to a save, which led us to build Swift Light.
 
 ## How Raft achieves atomicity
 
