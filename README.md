@@ -1,6 +1,6 @@
 # EC528 Project — Highly Available Object Storage Development
 
-**Team:** Abdoul Abdou, Bowen Tan, Gyoungmin Chae, Yihan Wang, Jiabao Chen   
+**Team:** Abdoul Abdou, Bowen Tan, Yihan Wang, Jiabao Chen   
 **Mentor:** Andressa Cabistani (Red Hat)  
 **Project:** OpenStack Swift — contributing a tested bug fix to a real distributed object store, to learn how it handles replication and durability.
 
@@ -23,7 +23,7 @@ local Linux and the team's prepared LightSail instances:
 
 - **RingBuilder and composite-builder bug fix — `SwiftBugFix` instance:** Follow the
   [bug-fix design document](docs/design-document-bug-fix.md)
-  to prepare the OpenStack Swift checkout, run experiments 0–11, and run the
+  to prepare the OpenStack Swift checkout, run experiments 0–13, and run the
   atomic-save unit tests.
 
 The bug-fix experiments run against the separate OpenStack Swift checkout;
@@ -33,15 +33,16 @@ they do not require the Swift Light cluster.
 
 | Path | Contents |
 | --- | --- |
-| `docs/` | Design proposal and design document |
-| `slides/` | Demo slides (`demo-1.pdf`, `demo-2.pdf`, ...) |
+| `docs/` | Design proposal, the Swift Light and bug-fix design documents, and the blog post |
+| `slides/` | Demo slides (`EC528_Demo1_Slides.pdf`, ...) and the final video link and script (`EC528_Final_Video.md`) |
 | `src/` | Source code |
-| `src/test/` | Unit tests (`client/`, `data/`, `proxy/`) and end-to-end tests (`service_integration_test/`) |
+| `src/test/` | Unit tests (`client/`, `data/`, `proxy/`), end-to-end tests (`service_integration_test/`) and the latency test (`performance_eval/`) |
 | `experiments/` | Scripts that reproduce every result you claim |
 
 ## Reproducing our results
 
-See [`docs/design-document-swift-light.md`](docs/design-document-swift-light.md). Every claim we make in a
+See the [Swift Light design document](docs/design-document-swift-light.md) and the
+[bug-fix design document](docs/design-document-bug-fix.md). Every claim we make in a
 demo or in the final presentation has a corresponding script in `experiments/`.
 
 ## Submission checklist

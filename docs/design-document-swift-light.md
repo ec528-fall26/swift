@@ -609,3 +609,19 @@ its arc's old primary, so a data server that has already died cannot be drained 
 its objects from the surviving replicas. If the process driving the migration crashes partway
 through, the migration stops halfway and has to be re-run, and until it is, the ring and the
 objects can be out of step.
+
+### Changes from the design proposal
+
+- **Quorum modes:** the proposal planned a strict mode (every replica must
+  accept) and a sloppy mode, with the acknowledgement count chosen per data
+  class. Swift Light implements the sloppy quorum only, with one replica count
+  for the whole cluster (`deploy.py up --replicas`). The experiments measure
+  the cost of atomic saves, which does not depend on the quorum mode.
+- **Performance baseline:** the proposal named `experiments/latency.sh`, a
+  p99 write latency and 1,000 acknowledged writes per second. Experiment 5
+  measures p95 write and read latency against the proposal's baseline table,
+  and experiment 0 measures sustained acknowledged writes (4,000 write cases)
+  against a deployed cluster.
+- **Comparison poster:** the planned `slides/poster.pdf` comparing Swift with
+  PostgreSQL became the [blog post](blog-post.md), which compares Swift's
+  temporary-file approach with Raft's append-only log.

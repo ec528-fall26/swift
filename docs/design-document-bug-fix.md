@@ -1034,9 +1034,20 @@ Every bug-fix objective from the [design proposal](design-proposal.md) is comple
 | --- | --- | --- |
 | Make `RingBuilder.save()` atomic | Done | Section 1; experiments 1–4, 12 and 13; `TestRingBuilder` save tests |
 | Make `CompositeRingBuilder.save()` atomic | Done | Section 1; experiments 5–11; `TestCompositeRingBuilder` save tests |
-| After an interrupted save, the last valid file is unchanged, loads, and supports ring position lookups | Done | Experiments 1, 2, 6, 7 |
+| After an interrupted save, the last valid file is unchanged, loads, and supports ring position lookups | Done | Experiments 2 and 7 (process kills, with lookups); experiments 1 and 6 (injected partial writes) |
 | Protect the file at every failure point: serialization, flush, `fsync`, `stat`, `chmod` and replacement | Done | Experiments 3, 8; unit tests |
-| Handle temporary files from failed saves; a stale temporary file must not block a save | Done | Experiments 2, 3, 7, 8, 10; unit tests |
+| Handle temporary files from failed saves; a stale temporary file must not block a save | Done | Experiments 2, 3, 7, 8, 10, 12; unit tests |
 | Give concurrent saves distinct temporary names | Done | `NamedTemporaryFile` in both saves (section 2) |
 | Preserve existing file modes and handle permission errors | Done | Experiments 3, 8, 11 and 13 |
 | Run Swift's existing suite together with new atomic-save tests | Done | Experiments 0, 5 and the 35 new tests in Swift's unit suite |
+
+### Changes from the design proposal
+
+- **Deployment milestone:** the proposal's Demo 3 milestone was the Launchpad
+  bug marked Fix Released, with community confirmation allowed if review was
+  delayed. The patch was submitted to the OpenStack Swift community as
+  [OpenDev change 1017887](https://review.opendev.org/c/openstack/swift/+/1017887)
+  and Swift's unit tests passed on Zuul. Release depends on upstream review.
+- **File permissions:** review of the patch found that a save narrowed the
+  builder's mode to `0600`. Preserving the mode, and experiments 11 and 13,
+  were added in response.
