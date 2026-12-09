@@ -4,7 +4,7 @@
 
 ## Video link
 
-<LINK HERE>
+[Final Demo Video (Google Drive)](https://drive.google.com/file/d/17KiF8WxH7VBo0IdQI3xPVPmHOh9epFYK/view?usp=drive_link)
 
 ## Script
 

@@ -8,6 +8,13 @@ Boston University EC528 Cloud Computing
 
 ---
 
+## Introduction
+    
+Swift is an open sourced, highly available, and eventual consistent file storage system. Throughout the semester, a student
+team in the Boston University Cloud Computing class worked together to fix a bug related to consistent hashing ring saving
+atomicity. For learning and testing purposes, the team built a separate light weighted system, Swift Light, measuring the
+performance influence of the bug patch. This post summarizes the team's work for the project.
+
 ## Bug reproduction and fix
 
 What happens if Swift runs out of disk space halfway through saving a ring builder? Say we just
@@ -294,10 +301,14 @@ and the atomic mode lands at or below the non-atomic save time.
 
 ### For Swift community contributors
 
-Future contributors can improve ring save durability by persisting the ring to disk after every 1/2 or 1/3 of the ring has
-completed migration, so a crash loses at most one segment of progress instead of the whole rebalance; persisting after every
-1/2 of the ring is Swift Light's current design. They can also introduce parallelism during ring saving, overlapping the
-temp-file write with data migration, to further improve throughput.
+The team verified, through experiments in Swift Light, that it is possible to get back the time lost to
+atomic overhead, primarily through the parallel save described above. Building on that result, the team
+proposes chunking the ring save: instead of persisting the whole ring in a single atomic operation, the ring
+is saved in chunks, so a crash during a ring update leaves only the chunk in flight to be recovered.
+Recovering part of the ring rather than the entire ring shortens the restart path, and this faster recovery
+makes the system more durable. Chunking is not part of this bug fix patch; community developers can take
+further investigation, for example tuning the chunk size and measuring how it trades recovery time against
+save overhead.
 
 ---
 
