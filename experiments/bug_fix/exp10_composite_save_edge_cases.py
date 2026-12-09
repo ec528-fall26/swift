@@ -90,6 +90,38 @@ class TestCompositeSaveEdgeCases(CompositeCase):
         return mock.patch.object(self.module, 'NamedTemporaryFile',
                                  observed_temporary, create=True)
 
+    def test_save_readers_see_old_or_new_file(self):
+        # A reader loading the composite while a save runs sees the complete
+        # old file until the rename and the complete new file after it.
+        cb, cb_file = self.composite, str(self.path)
+        old_version = cb.version
+        cb.version += 1
+        seen = []
+        real_rename = os.rename
+
+        def observed_rename(old, new):
+            seen.append(self.module.CompositeRingBuilder.load(cb_file).version)
+            real_rename(old, new)
+            seen.append(self.module.CompositeRingBuilder.load(cb_file).version)
+
+        with mock.patch('os.rename', observed_rename):
+            cb.save(cb_file)
+        self.assertEqual([old_version, old_version + 1], seen)
+
+    def test_save_after_stale_temp_file(self):
+        # A writer killed before its rename can leave a temporary file
+        # behind; it must not block or be confused with a later save.
+        cb, cb_file = self.composite, str(self.path)
+        stale_file = cb_file + 'stale'
+        with open(stale_file, 'w') as fp:
+            fp.write('{"half-written')
+        cb.version += 1
+        cb.save(cb_file)
+        self.assertEqual(cb.to_dict(),
+                         self.module.CompositeRingBuilder.load(cb_file).to_dict())
+        with open(stale_file) as fp:
+            self.assertEqual('{"half-written', fp.read())
+
     def test_relative_path_save_uses_current_directory(self):
         directory = self.path.parent / 'relative'
         directory.mkdir()

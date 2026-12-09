@@ -3,7 +3,7 @@
 
 Claim
 -----
-Serialization, explicit flush, file-fsync, and replacement errors leave the
+Serialization, explicit flush, file-fsync, stat, chmod, and replacement errors leave the
 previous composite file unchanged and loadable, remove this attempt's temporary
 file, and propagate the error. A failed first save creates no composite file.
 A failing cleanup does not mask the original error, a save of an uncomposed
@@ -64,7 +64,16 @@ class TestCompositeSaveFailureCleanup(CompositeCase):
 
         def fail(*args, **kwargs):
             injected.append(stage)
+            if stage in ('stat', 'chmod'):
+                raise PermissionError(message)
             raise OSError(message)
+
+        real_stat = os.stat
+
+        def stat_target(path, *args, **kwargs):
+            if path == str(self.path):
+                fail()
+            return real_stat(path, *args, **kwargs)
 
         def partial_dump(obj, handle, **kwargs):
             payload = json.dumps(obj, **kwargs)
@@ -83,6 +92,10 @@ class TestCompositeSaveFailureCleanup(CompositeCase):
                                       observed_temporary, create=True)
         elif stage == 'file_fsync':
             patch = mock.patch.object(os, 'fsync', fail)
+        elif stage == 'stat':
+            patch = mock.patch.object(os, 'stat', stat_target)
+        elif stage == 'chmod':
+            patch = mock.patch.object(os, 'chmod', fail)
         else:
             # Swift's renamer may retry os.rename. Both attempts must fail.
             patch = mock.patch.object(os, 'rename', fail)
@@ -103,6 +116,12 @@ class TestCompositeSaveFailureCleanup(CompositeCase):
 
     def test_file_fsync_failure(self):
         self.check_failure('file_fsync')
+
+    def test_save_chmod_failure(self):
+        self.check_failure('chmod')
+
+    def test_save_stat_failure(self):
+        self.check_failure('stat')
 
     def test_replacement_failure(self):
         self.check_failure('replacement')

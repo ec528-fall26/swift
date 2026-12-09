@@ -1,14 +1,11 @@
 # Design Document
 
-*Due in the `demo-2` branch, updated for `demo-3` and `final-demo`.
-**The TA will run this document.** If they cannot follow it, you lose the points.*
-
 ## 1. Architecture
 
 `swift_light` is a three-tier object store laid out the way upstream Swift is: a client, a proxy
 tier, and a set of storage nodes, with no metadata master anywhere in the path. Placement comes
 from a consistent-hashing ring that every proxy holds a copy of, so any proxy can answer "where
-does this object live?". The ring is stored on disk, which makes it survives a crash.
+does this object live?". The ring is stored on disk, so it survives a crash.
 For each object the ring yields an ordered list of servers that may
 hold it: the primary first, then the remaining replicas, then a set of substitutes further down
 the list.  
@@ -38,10 +35,22 @@ replica is down. If the quorum is never reached, the command fails.
 
 ### Adding/Removing a node to/from the cluster
 
-When adding/removing a node to/from the cluster, a new version of the ring, marking the complete state, is generated.
-It's then persisted to disk so that on reboot, this information is not lost. The actual ring then gradually moves
-toward that completed version by updating 1 vnode at a time. Along with the ring update, actual data transfer happens
-in background as well. 
+The ring builder first saves the target ring. By default, one data server
+accounts for 100 virtual nodes. Adding or removing it changes 100 points on
+the ring. We apply 50 changes at a time and save the live ring after each
+batch. This gives us three saves per membership change, one for the target
+and two for the live ring.
+
+The next batch's placement is known before the objects move. A background
+thread writes and syncs `ring.json.temp` while the main thread copies the
+objects. The main thread waits for the writer with `join()`. If either
+operation fails, the temporary ring is not installed. Once both succeed,
+`os.replace()` installs the new ring and the builder syncs the directory.
+After an interruption, rerunning the same change resumes from the last
+saved ring towards the stored target. The unfinished batch may need to
+be repeated.
+
+<img src="Pictures/exp6-ring-save-optimization.png" width="600">
 
 ### Atomic save
 
@@ -50,7 +59,9 @@ temporary file in the destination directory, flushing and synchronizing its cont
 then atomically replacing the destination. Readers see the previous complete file or
 the new complete file instead of a partially written replacement. The system also
 attempts to synchronize the containing directory. This applies to each local file;
-it does not make an update atomic across all replicas.
+it does not make an update atomic across all replicas. Deletes are a plain unlink in
+both write modes: there is no half-written content to prevent, so a delete does not
+pay for a temporary file and a rename.
 
 ## 2. Design decisions
 
@@ -80,8 +91,8 @@ provide strong consistency or guarantee that a read returns the newest version.
 
 We use atomic replacement to avoid exposing partially written files. This carries the
 same principle as the RingBuilder bug fix into Swift Light's metadata and object
-writes. Synchronization adds work to each save; measuring that performance cost is
-planned for Demo3. Directory synchronization is best-effort, so we do not claim
+writes. Experiments 0 and 6 measure what this costs with and without objects
+to migrate. Directory synchronization is best-effort, so we do not claim
 unconditional power-loss durability.
 
 ## 3. Setup
@@ -93,12 +104,11 @@ unconditional power-loss durability.
 | OS | Linux |
 | Python | 3.12 |
 | Disk | A few GB.|
-| Free ports | `8000` (proxy, for clients), `8010` (proxy, for data servers), and `9001`–`9003` (the three data servers).|
+| Free ports | `8000` (proxy, for clients), `8010` (proxy, for data servers), `9001`–`9003` (the three data servers), and `9100` (the joining server in experiment 6).|
 
 ```bash
-git clone https://github.com/ec528-fall26/swift.git
-cd <cloned swift repo directory>
-git checkout Demo2_BugFix
+git clone -b FinalDemo_Optimization https://github.com/ec528-fall26/swift.git
+cd swift
 ```
 
 ### Using the team's LightSail instance
@@ -110,11 +120,15 @@ AWS project. This can be done by clicking `Connect using SSH` in the LightSail d
 ### Starting the cluster
 
 `deploy.py` is the entry point of the system. For experimenting basic functions, it starts the cluster with
-three data servers, and a write is considered success after 2 write success is received.
+three data servers, and a write succeeds once two data servers acknowledge it.
 
 ```bash
 cd /home/ubuntu/swift
+# First terminal
 python3 src/swift_light/deploy.py up
+
+# Second terminal, from the same checkout
+cd /home/ubuntu/swift
 python3 src/swift_light/deploy.py status
 ```
 
@@ -134,9 +148,8 @@ python3 src/swift_light/deploy.py down
 
 ## 4. Running the experiments
 
-Experiments 1 and 2 need the cluster running. Experiment 0 deploys and stops its own
-cluster in the mode it measures, and experiments 3, 4 and 5 run the test suites on
-temporary state. Once the setup process is completed, all of them can be run in a
+Experiments 0, 1, 2 and 6 need a deployed cluster. Experiments 3, 4 and 5 run the
+test suites on temporary state. Once the setup process is completed, all of them can be run in a
 separate terminal.
 
 Experiments 1 and 2 also expect the team's files `SwiftLightFiles/Hello.txt`.
@@ -145,29 +158,36 @@ Experiments 1 and 2 also expect the team's files `SwiftLightFiles/Hello.txt`.
 
 | | |
 | --- | --- |
-| Supports | Atomic mode writes more per case than non-atomic mode, and the difference is small that the performance sacrafise is affordable. |
-| Command | `python3 experiments/swift_light/exp0_atomic_overhead.py --mode <MODE?>` |
+| Supports | Compares end-to-end latency for writes, deletes, joins and leaves under the two write modes. The ring changes run without objects to migrate. |
+| Command | `python3 experiments/swift_light/exp0_atomic_overhead.py --mode atomic` |
 | Expected runtime | Roughly 20 minutes |
 | Expected output | A per-case table (cases, failures, seconds, ms/case, p50/p95/p99, cases/second), the ring writes and the cost of one, and `every case succeeded`. |
 | Requires | The cluster deployed in the mode `--mode` names; the experiment is run once per mode. |
 
-**Note: This experiment requires the system to be deployed in specific momdes, so please do not follow the setup instruction
-for this experiment only. Detailed setup instructions are included in the bash command below.**
+Run `deploy.py up` in the first terminal and the experiment in the second.
+Use the same directory in both terminals. Wait for the cluster to start
+before running each case and stop it before changing modes.
 
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
-python src/swift_light/deploy.py up non_atomic
-python experiments/swift_light/exp0_atomic_overhead.py --mode non_atomic --json non_atomic.json
-echo "exit=$?"
-python src/swift_light/deploy.py down
+# First terminal
+python3 src/swift_light/deploy.py up non_atomic
 
-python src/swift_light/deploy.py up
-python experiments/swift_light/exp0_atomic_overhead.py --mode atomic --json atomic.json
+# Second terminal
+python3 experiments/swift_light/exp0_atomic_overhead.py --mode non_atomic --json non_atomic.json
 echo "exit=$?"
-python src/swift_light/deploy.py down
+python3 src/swift_light/deploy.py down
+
+# First terminal
+python3 src/swift_light/deploy.py up atomic
+
+# Second terminal
+python3 experiments/swift_light/exp0_atomic_overhead.py --mode atomic --json atomic.json
+echo "exit=$?"
+python3 src/swift_light/deploy.py down
 ```
 
 #### In the team's LightSail instance
@@ -175,12 +195,18 @@ python src/swift_light/deploy.py down
 ```bash
 cd /home/ubuntu/swift
 
+# First terminal
 python3 src/swift_light/deploy.py up non_atomic
+
+# Second terminal
 python3 experiments/swift_light/exp0_atomic_overhead.py --mode non_atomic --json non_atomic.json
 echo "exit=$?"
 python3 src/swift_light/deploy.py down
 
-python3 src/swift_light/deploy.py up
+# First terminal
+python3 src/swift_light/deploy.py up atomic
+
+# Second terminal
 python3 experiments/swift_light/exp0_atomic_overhead.py --mode atomic --json atomic.json
 echo "exit=$?"
 python3 src/swift_light/deploy.py down
@@ -190,12 +216,21 @@ Runs 10,000 cases against the running cluster: 80% on data (half writing a file,
 half deleting one written earlier) and 20% on the ring (half adding a data
 server, half removing one).  
 
-For data writes, one case corresponds to one write/remove, but for the ring, 100 cases results in 3 write/remove.
-This is because adding/remomving one machine to the cluster requires 100 ring changes(one per vnode). If the system
-persists to disk after every vnode change, the performance will be unacceptable. The system, instead, stash changes and
-flush 50 vnodes at once. See the *Architecture* section for details.
+One file write includes the client's placement lookup and the writes to
+the replicas. A join or leave includes the target save and both batch
+saves. The table gives the mean time per operation in our run.
 
-This experiment starts and stops its own cluster.
+| Operation | Non-atomic | Atomic |
+| --- | --- | --- |
+| File write | 53.16 ms | 60.71 ms |
+| File delete | 52.99 ms | 51.23 ms |
+| Node join | 43.08 ms | 62.70 ms |
+| Node leave | 42.08 ms | 61.43 ms |
+
+<img src="Pictures/exp0-optimized.png" width="600">
+
+Atomic writes took 7.55 ms longer on average. A join took 19.62 ms longer
+and a leave 19.35 ms longer. Both modes unlink the file on a delete.
 
 Each case is a real request to a deployed cluster, so its time includes TCP setup
 and HTTP overhead as well as the save itself. The absolute per-case numbers are
@@ -214,9 +249,9 @@ non-atomic runs of this experiment are compared with each other, on the same mac
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
-python experiments/swift_light/exp1_write_file.py
+python3 experiments/swift_light/exp1_write_file.py
 echo "exit=$?"
 ```
 
@@ -246,16 +281,16 @@ This uploads `SwiftLightFiles/Hello.txt` into the cluster under the path
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
-python experiments/swift_light/exp2_read_file.py
+python3 experiments/swift_light/exp2_read_file.py
 echo "exit=$?"
 ```
 
 Optional: to take a look at the downloaded file
 
 ```bash
-cd <cloned swift repo directory>/SwiftLightFiles
+cd /path/to/swift/SwiftLightFiles
 
 <your favorite text editor> Hello_downloaded.txt
 ```
@@ -288,13 +323,20 @@ a short read or a stale replica fails instead of passing quietly.
 | Supports | Each component behaves as specified on its own: the client's path-to-key mapping, the ring's layout and placement, the data server's file store and HTTP routes, and the proxy's heartbeat monitor. |
 | Command | `python3 experiments/swift_light/exp3_unit_tests.py [MODE]` |
 | Expected runtime | Under 15 seconds. |
-| Expected output | `Ran 60 tests`, `OK`, `[exp3] OK`, and `RESULT: PASS` under atomic mode. |
-| Requires | Python 3.12 and a writable temporary directory. No deployed cluster and no `SwiftLightFiles/Hello.txt`. |
+| Expected output | `Ran 62 tests`, `OK`, `[exp3] OK`, and `RESULT: PASS` under atomic mode. |
+| Requires | Python 3.12 and a writable temporary directory. No deployed cluster is needed. |
+
+The 62 tests cover the client (11), data servers (30) and proxy (21).
+Two checks in `src/test/proxy/test_ring_rebalance.py` cover the optimization.
+`test_a_batch_flushes_its_scratch_ring_off_the_moving_thread` checks that
+the thread moving the objects does not write the temporary ring.
+`test_a_failed_scratch_write_never_commits_the_batch` checks that a failed
+write leaves the previous ring in place.
 
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
 # atomic:
 python3 experiments/swift_light/exp3_unit_tests.py
@@ -321,14 +363,16 @@ echo "exit=$?"
 
 #### Atomic-save and crash-injection tests
 
-These are the checks that fail under `non_atomic`.
+These are the nine checks that fail under `non_atomic`. The first test runs
+four subtests, one per failure stage (`write`, `flush`, `fsync`, `replace`),
+and each is reported separately.
 
 | Test case | Description |
 | --- | --- |
-| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` | A failure while writing the temporary file must leave the old object intact, with no leftover temporary file and a working retry. |
-| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` | A failure during the flush must leave the old object intact. |
-| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` | A failure during the sync must leave the old object intact. |
-| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` | A failure at the replace must leave the old object intact. |
+| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` (`stage=write`) | A failure while writing the temporary file must leave the old object intact, with no leftover temporary file and a working retry. |
+| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` (`stage=flush`) | A failure during the flush must leave the old object intact. |
+| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` (`stage=fsync`) | A failure during the sync must leave the old object intact. |
+| `AtomicSaveTests.test_handled_failures_preserve_old_contents_and_remove_temporary_files` (`stage=replace`) | A failure at the replace must leave the old object intact. |
 | `AtomicSaveTests.test_successful_save_orders_real_io_before_atomic_replacement` | A successful save writes, flushes, syncs and closes before it replaces anything. |
 | `AtomicSaveTests.test_readers_see_old_before_replacement_and_new_after` | A reader sees the old object until the replace, then the new one, never a mixture. |
 | `CrashAtomicityTests.test_a_kill_while_writing_the_temporary_file_preserves_the_old_contents` | A writer hard-killed half-way through the temporary file must leave the old object intact, and a later save must still succeed. |
@@ -348,7 +392,7 @@ These are the checks that fail under `non_atomic`.
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
 # atomic:
 python3 experiments/swift_light/exp4_integration_tests.py
@@ -393,7 +437,7 @@ echo "exit=$?"
 #### How to run the experiment
 
 ```bash
-cd <cloned swift repo directory>
+cd /path/to/swift
 
 python3 experiments/swift_light/exp5_latency.py
 echo "exit=$?"
@@ -421,16 +465,99 @@ That overhead is why `exp0`'s per-case numbers are much higher.
 `performance_eval/test_backend_latency.py` :: `BackendLatencyTests.test_a_timed_write_reaches_every_replica`
 asserts that every server's store is atomic, so it would fail if the run were forced non-atomic.
 
+### Experiment 6: a membership change that moves real objects
+
+| | |
+| --- | --- |
+| Supports | Measures the time spent saving the ring on the main thread during a membership change with real object transfers. |
+| Command | `python3 experiments/swift_light/exp6_migration_overhead.py --mode atomic` |
+| Expected runtime | About 10 minutes per mode at the defaults (30 changes, 100 objects seeded). |
+| Expected output | A two-row table (cases, failed, seconds, ms/case, std dev, p50/p95/p99, cases/s), a `data movement` line, a `ring saves` line (total, ms per change, ms per ring write), and `every case succeeded`. |
+| Requires | The cluster up, deployed in the mode `--mode` names. No client traffic while it runs. |
+
+#### How to run the experiment
+
+The current `atomic` mode prepares the temporary ring in parallel. To run
+the sequential version with the same experiment script, make a separate
+copy of the current sources and take just the ring implementation from
+`62d12c1`, the parent of the optimization commit `6670724`. Run the
+following commands in the first terminal with the cluster stopped:
+
+```bash
+cd /path/to/swift
+sequential=$(mktemp -d)
+git archive HEAD src experiments/swift_light | tar -x -C "$sequential"
+ring=src/swift_light/proxy_server/consistent_hashing_ring.py
+git show "62d12c1:$ring" > "$sequential/$ring"
+echo "$sequential"
+```
+
+Use two terminals as in experiment 0. In the first terminal, start the
+cluster from the course repository. In the second, set `sequential` to the
+directory printed above and run the commands from the same repository.
+Each run uses the deployment and experiment from the same directory.
+The experiment rebalances a copy of the ring.
+
+```bash
+# First terminal
+python3 src/swift_light/deploy.py up non_atomic
+
+# Second terminal
+python3 experiments/swift_light/exp6_migration_overhead.py --mode non_atomic --json direct.json
+echo "exit=$?"
+python3 src/swift_light/deploy.py down
+
+# First terminal
+(cd "$sequential" && python3 src/swift_light/deploy.py up atomic)
+
+# Second terminal
+(cd "$sequential" && python3 experiments/swift_light/exp6_migration_overhead.py --mode atomic --json sequential.json)
+echo "exit=$?"
+(cd "$sequential" && python3 src/swift_light/deploy.py down)
+
+# First terminal
+python3 src/swift_light/deploy.py up atomic
+
+# Second terminal
+python3 experiments/swift_light/exp6_migration_overhead.py --mode atomic --json parallel.json
+echo "exit=$?"
+python3 src/swift_light/deploy.py down
+```
+
+#### In the team's LightSail instance
+
+Use `/home/ubuntu/swift` in both terminals in place of `/path/to/swift`.
+Keep port `9100` free for the joining server. Leave the object keys, node
+addresses and joining port unchanged and compare the copy counts across
+runs. The sequential report is in `$sequential/sequential.json`.
+
+#### Results
+
+We measured 15 joins and 15 leaves per configuration. The `ring saves`
+line gives the mean time per membership change over the 30 cases.
+
+| Write mode | Mean ring-save time per membership change |
+| --- | --- |
+| Non-atomic | 22.0 ms |
+| Atomic without parallelization | 39.7 ms |
+| Atomic with parallelization | 21.7 ms |
+
+<img src="Pictures/exp6-ring-saves-per-write.png" width="600">
+
+The timer counts the target save and the calls on the main thread that
+save or install each batch. It excludes object copies, the background
+write and any wait for the writer to finish. Overlapping the write with
+migration reduced the measured ring-save time by 18.0 ms per change
+(45.3%). The result applies only to those timed calls. Total migration
+time also depends on the objects moved. The 0.3 ms difference from direct
+writes is too small to establish a speed advantage.
+
 ## 5. Claims and limitations
 
 ### Claims
 
-Performance claims and broader claims about failure recovery, fallback behavior, and
-crash durability are deferred to Demo3, pending the relevant benchmarks and experiments.
-Experiment 0 now measures the one performance number the write mode introduces: what
-atomic writes cost while the cluster is running.
-The current experiments support two functional claims, that cost measurement, and
-automated coverage of the behaviours the tests encode:
+The experiments check object contents, exercise failure cases and measure
+what atomic saves cost with and without data migration.
 
 - **Acknowledged replicas contain the uploaded bytes:** Experiment 1 checks that the
   configured number of distinct servers acknowledge the upload and that each returns
@@ -441,13 +568,13 @@ automated coverage of the behaviours the tests encode:
 - **Atomic mode costs a little more per write:** Experiment 0 runs 10,000 cases
   (file writes, deletes, node joins and node leaves) against a deployed cluster in
   each mode and reports per-case milliseconds, p50/p95/p99 and cases per second.
-  Atomic mode costs more in each category, but by a margin small next to the cost
-  of the request itself: the extra work is the temporary-file write, flush, fsync
-  and atomic replace, which happen once per save, while the case still pays for
-  lookup, quorum writes and HTTP. What that buys is a ring that never lands
-  half-written. The two runs are compared from their JSON reports side by side; a
-  gap smaller than the reported sample standard deviation is jitter, not a result.
-  This measures cost, not crash survival.
+  Atomic writes took 7.55 ms longer per object and joins and leaves took
+  about 20 ms longer per change when there were no objects to move.
+- **A batch can prepare its ring while objects move:** Experiment 6 measured
+  39.7 ms per change for sequential atomic saves and 21.7 ms with the
+  background writer. The measurement covers the main thread's ring-save
+  calls. Experiment 3 checks that a failed temporary write prevents the
+  batch from being installed.
 - **One write and one read stay inside the latency baseline:** Experiment 5 times
   100 writes and 100 reads one at a time against a real ring and real file stores
   and reports p95 10.93 ms for writes and 2.83 ms for reads, against the 50 ms and
@@ -482,3 +609,19 @@ its arc's old primary, so a data server that has already died cannot be drained 
 its objects from the surviving replicas. If the process driving the migration crashes partway
 through, the migration stops halfway and has to be re-run, and until it is, the ring and the
 objects can be out of step.
+
+### Changes from the design proposal
+
+- **Quorum modes:** the proposal planned a strict mode (every replica must
+  accept) and a sloppy mode, with the acknowledgement count chosen per data
+  class. Swift Light implements the sloppy quorum only, with one replica count
+  for the whole cluster (`deploy.py up --replicas`). The experiments measure
+  the cost of atomic saves, which does not depend on the quorum mode.
+- **Performance baseline:** the proposal named `experiments/latency.sh`, a
+  p99 write latency and 1,000 acknowledged writes per second. Experiment 5
+  measures p95 write and read latency against the proposal's baseline table,
+  and experiment 0 measures sustained acknowledged writes (4,000 write cases)
+  against a deployed cluster.
+- **Comparison poster:** the planned `slides/poster.pdf` comparing Swift with
+  PostgreSQL became the [blog post](blog-post.md), which compares Swift's
+  temporary-file approach with Raft's append-only log.

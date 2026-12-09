@@ -19,10 +19,10 @@ runtime, and expected result in the relevant design document:
 
 ## Ring-builder bug-fix experiments
 
-Experiments 0–4 check `RingBuilder.save()`: a new builder is prepared in a
-temporary file, flushed and synced, then renamed over the destination before
-its containing directory is synced. Experiments 5–11 check
-`CompositeRingBuilder.save()` in the same way; they are described under
+Experiments 0–4, 12 and 13 check `RingBuilder.save()`: a new builder is
+prepared in a temporary file, flushed and synced, given the existing file's
+mode, then renamed over the destination before its containing directory is
+synced. Experiments 5–11 check `CompositeRingBuilder.save()` in the same way; they are described under
 [Composite-builder bug-fix experiments](#composite-builder-bug-fix-experiments)
 and use the same setup.
 
@@ -33,12 +33,16 @@ on the team's prepared LightSail instance, as in the
 
 ### Local Linux
 
-On a clean Ubuntu 24.04 machine, obtain the implementation and experiments:
+On a clean Ubuntu 24.04 machine, clone this course repository and the Swift
+fork side by side, copy the experiment scripts into the fork, and prepare the
+environment:
 
 ```bash
-git clone https://github.com/HankWang05/EC528_swift.git
+git clone -b FinalDemo_Optimization https://github.com/ec528-fall26/swift.git
+git clone -b bug/1693149 https://github.com/HankWang05/EC528_swift.git
 cd EC528_swift
-git switch demo3bugs
+mkdir -p experiments
+cp ../swift/experiments/bug_fix/*.py ../swift/experiments/bug_fix/setup.sh experiments/
 bash experiments/setup.sh
 source .venv/bin/activate
 ```
@@ -50,12 +54,17 @@ cd /path/to/EC528_swift
 source .venv/bin/activate
 ```
 
-The `demo3bugs` branch contains both fixes and all twelve bug-fix experiments.
-The commands for experiments 0–11 below run from that directory, which contains
-`swift/`, `test/unit/`, and `experiments/`. Ensure the twelve numbered scripts,
-`experiments/atomic_save_support.py`, and `experiments/composite_save_support.py`
-are present. If using the submitted copies in `bug_fix/`, place them directly in
-the implementation's `experiments/` directory.
+Run the submitted scripts directly from this project on Linux, pointing
+to the patched EC528_swift checkout containing the Swift unit tests.
+
+```bash
+export SWIFT_SRC="$(cd ../EC528_swift && pwd)"
+python3 experiments/bug_fix/exp11_composite_save_file_mode.py --swift-src "$SWIFT_SRC"
+```
+
+The shorter commands below assume you copied the contents of `bug_fix/`
+into the implementation's `experiments/` directory and changed to the
+implementation root. Keep both support modules beside the numbered scripts.
 
 ### LightSail
 
@@ -71,7 +80,6 @@ git status --short
 ls experiments/
 ```
 
-Use `/opt/ec528-swift` instead if that is where the prepared checkout is stored.
 No course-project checkout or Swift Light cluster is required on the instance.
 Run each experiment below separately and follow it with `echo "exit=$?"` to
 record the result. `--swift-src "$PWD"` explicitly selects the implementation
@@ -113,9 +121,10 @@ Runs `TestRingBuilder.test_save_partial_dump_does_nothing`. That test saves a
 valid builder, patches `pickle.dump` to write half the serialized bytes and
 raise `OSError`, then compares the original bytes and reloads the builder.
 
-**Runtime:** normally seconds. **Expected result:** direct overwriting fails
-the byte-preservation check; the atomic-save implementation preserves the bytes,
-allows loading, and passes with exit `0`.
+**Runtime:** normally seconds. **Expected result:** on `bug/1693149` the
+atomic-save implementation preserves the bytes, allows loading, and passes with
+exit `0`. The test was added by the patch, so the original tree reports
+`SKIP (test not found)` with exit `77`.
 
 **Interpretation:** this experiment injects an exception; it does not kill a
 process.
@@ -158,15 +167,14 @@ python3 experiments/exp3_save_failure_cleanup.py \
     --swift-src "$PWD" --results-json exp3-results.json
 ```
 
-Five tests cover partial serialization, explicit file flush, file `fsync`,
-replacement, and first-save ID recovery. Each injected failure must be reached
-and produce the expected error. Existing-builder checks require byte-identical
-old contents, successful loading and partition-device lookups, and no extra
-files. The first-save check requires a reset ID and no destination or temporary
-file left behind.
+Nine tests cover partial serialization, explicit flush, file `fsync`, `stat`,
+`chmod`, replacement, first-save ID recovery, cleanup failure and retry.
+A failed update must leave the previous file readable and byte-identical.
+If unlink also fails, the original error must reach the caller and only the
+temporary file from that attempt may remain. A retry must install the update.
 
 **Runtime:** normally seconds, with a 90-second worker deadline.
-**Expected result:** `Ran 5 tests`, `OK`, `RESULT: PASS`, and exit `0` when all
+**Expected result:** `Ran 9 tests`, `OK`, `RESULT: PASS`, and exit `0` when all
 failure-handling checks pass.
 
 **Limits:** these checks use a writable temporary filesystem. They do not
@@ -207,7 +215,7 @@ this check requires a successful directory sync to be observed.
 
 `experiments/atomic_save_support.py` supplies common populated-builder fixtures,
 implementation-path verification, revision reporting, and bounded workers for
-experiments 2–4. Keep it beside those scripts. They accept `--timeout SECONDS`
+experiments 2–4, 12 and 13. Keep it beside those scripts. They accept `--timeout SECONDS`
 (default `90`) and `--results-json PATH`, and print the actual imported
 `builder.py` path. Their elapsed times describe test runtime, not performance
 overhead of atomic saving.
@@ -220,8 +228,8 @@ overhead of atomic saving.
 
 For before/after evidence, run the same scripts against the unpatched and
 patched implementations using `--swift-src`, recording each revision and named
-failures. Do not change the implementation during a run. Experiments 0–4 do not
-establish composite-builder atomicity, which experiments 5–11 test,
+failures. Do not change the implementation during a run. Experiments 0–4, 12
+and 13 do not establish composite-builder atomicity, which experiments 5–11 test,
 concurrent-writer isolation, or running-cluster client behavior.
 
 `experiments/setup.sh` prepares the environment; it is not an experiment and does
@@ -237,7 +245,8 @@ streamed `json.dump` into it with no `fsync`. An interrupted save left an empty
 or truncated file, and the next load failed with *"File does not contain valid
 composite ring data"*. The patched save converts the destination to an absolute
 path, builds the metadata first, writes it to a `NamedTemporaryFile` in the
-destination's directory, flushes and syncs it, replaces the destination with
+destination's directory, flushes and syncs it, copies the existing file's mode
+to it, replaces the destination with
 `renamer(..., fsync=True)`, and removes the temporary file if anything fails.
 
 They use the same environment as experiments 0–4: run them from the prepared
@@ -245,7 +254,8 @@ They use the same environment as experiments 0–4: run them from the prepared
 [Local Linux](#local-linux) and [LightSail](#lightsail). No running cluster,
 production builder, or composite file is needed: experiments 6–11 compose a
 real composite from two component builders, in different regions, inside a
-temporary directory. All seven pass on the patched implementation.
+temporary directory. All seven composite experiments, 5–11, pass on the
+patched implementation.
 
 ### Experiment 5: composite unit-suite regression checks
 
@@ -265,12 +275,8 @@ collection or import error in `composite_builder.py` is reported as `77`, not as
 a result. `--dry-run` prints the command without running it.
 
 **Runtime:** normally seconds, with a 600-second limit. **Expected result:**
-`58 passed` (upstream's 43 tests plus the 15 composite atomic-save unit tests
-below), a result block, `RESULT: PASS`, and exit `0`.
-
-**Interpretation:** none of upstream's composite tests interrupts or fails a
-save, so this is regression evidence only; experiments 6–10 test the fix. It
-passes on both the unpatched and the patched implementation.
+all collected composite tests pass and the runner exits with code `0`.
+The selected checkout determines which regression tests run.
 
 ### Experiment 6: preserve the composite file after partial serialization
 
@@ -334,7 +340,7 @@ python3 experiments/exp8_composite_save_failure_cleanup.py \
     --swift-src "$PWD" --results-json exp8-results.json
 ```
 
-Eight tests cover partial serialization, explicit file flush, file `fsync`, and
+Ten tests cover partial serialization, explicit flush, `fsync`, `stat`, `chmod`, and
 replacement failures; a failed first save, which must leave neither a
 destination nor a temporary file; a failing cleanup, which must still raise the
 original error; an uncomposed builder, which must be rejected with "No composed
@@ -344,7 +350,7 @@ produce the expected error. Existing-file checks require byte-identical old
 contents, successful loading and composition, and no extra files.
 
 **Runtime:** normally seconds, with a 90-second worker deadline.
-**Expected result:** `Ran 8 tests`, `OK`, `RESULT: PASS`, and exit `0` when all
+**Expected result:** `Ran 10 tests`, `OK`, `RESULT: PASS`, and exit `0` when all
 failure-handling checks pass.
 
 **Limits:** these checks use a writable temporary filesystem. They do not
@@ -400,9 +406,11 @@ must place the temporary file and the result there and record an absolute
 untouched; 25 consecutive saves with no temporary files left; the persisted
 JSON keys and values; and a separate reader process that loads the composite
 continuously while 200 saves run, where every load must succeed.
+Two additional tests check reads immediately before and after rename and
+verify that a stale temporary file survives a later save unchanged.
 
 **Runtime:** normally seconds, with a 90-second worker deadline.
-**Expected result:** `Ran 5 tests`, the reader's load count, `OK`,
+**Expected result:** `Ran 7 tests`, the reader's load count, `OK`,
 `RESULT: PASS`, and exit `0`.
 
 **Limits:** one writer only; this does not test multiple concurrent writers,
@@ -410,26 +418,40 @@ network filesystems, or power loss.
 
 ### Experiment 11: composite file permissions
 
-**Claim tested:** a save never makes the composite file more permissive. An
-update may keep or remove permissions but must not add any, and a first save
-must not exceed an ordinary file's mode under the current umask.
+Each update must preserve the exact mode. The test saves three times at
+each of `0600`, `0640`, `0644`, `0660` and `0664`, reloading the version after
+every save. A first save under umask `0022` must grant no more permissions
+than a regular file created in the same directory.
 
 ```bash
-python3 experiments/exp11_composite_save_file_mode.py \
-    --swift-src "$PWD" --results-json exp11-results.json
+python3 experiments/exp11_composite_save_file_mode.py --swift-src "$PWD"
 ```
 
-Two tests cover an update starting from each of `0600`, `0640`, `0644`, `0660`,
-and `0664`, and a first save compared with a plainly created file in the same
-directory. Each prints the resulting mode.
+Expect two passing tests in seconds, with a 90-second timeout.
 
-**Runtime:** normally seconds, with a 90-second worker deadline.
-**Expected result:** `Ran 2 tests`, the observed modes, `OK`, `RESULT: PASS`,
-and exit `0`. The patched save produces `0600`, which is narrower than the
-previous mode and is accepted.
+### Experiment 12: RingBuilder edge cases
 
-**Limits:** only the final file's permission bits are checked, not the
-temporary file during the save, ownership, or ACLs.
+```bash
+python3 experiments/exp12_save_edge_cases.py --swift-src "$PWD"
+```
+
+Seven tests cover stale files, relative paths, repeated saves, saving to a
+new path, reads on both sides of rename, a concurrent reader during 20 saves
+and pickle protocol 2 compatibility. Expect seven passing tests in seconds,
+with a 90-second timeout.
+
+### Experiment 13: RingBuilder file permissions
+
+```bash
+python3 experiments/exp13_save_file_mode.py --swift-src "$PWD"
+```
+
+The same five modes and three updates per mode as experiment 11 must preserve
+the exact permissions and builder ID while installing each new version.
+First saves must respect umasks `0022`, `0077` and `0277`. Expect two passing
+tests in seconds, with a 90-second timeout. Experiments 12 and 13 use
+`atomic_save_support.py`. Both permission experiments check final mode bits
+only. Ownership and ACLs are outside their scope.
 
 ### Composite shared support and result interpretation
 
@@ -448,28 +470,18 @@ power-loss recovery, or running-cluster client behavior.
 
 ### Atomic-save unit tests in Swift's test suite
 
-The bug-fix experiments' checks are also integrated into Swift's own unit suite,
-so they run with every change in Swift's CI:
-
-- `test/unit/common/ring/test_builder.py`, `TestRingBuilder`: 12 save tests
-  covering partial serialization; explicit-flush, `fsync`, rename, and
-  failed-first-save failures; a failing cleanup; the durability order; a stale
-  temporary file; a bare relative path; and repeated saves.
-- `test/unit/common/ring/test_composite_builder.py`, `TestCompositeRingBuilder`:
-  15 new tests covering the same failures plus a retry after failure, readers
-  seeing the old or new file across the rename, a new path, repeated saves, and
-  file permissions.
+The patched EC528_swift checkout includes atomic-save tests in
+`test/unit/common/ring/test_builder.py` and
+`test/unit/common/ring/test_composite_builder.py`. Run these from that checkout.
 
 ```bash
 python3 -m pytest test/unit/common/ring/test_builder.py \
     test/unit/common/ring/test_composite_builder.py -k save -v -p no:cacheprovider
 ```
 
-**Runtime:** a few seconds. **Expected result:** all 28 save tests `PASSED`; the
-changed files also pass `flake8`. The kill and concurrent-reader experiments are
-represented by deterministic checks of the on-disk state at each step; the
-experiments above remain the evidence for real process kills, real concurrent
-readers, and before/after comparisons.
+Expect all selected tests to pass. The standalone interruption experiments
+also kill a real writer process. The RingBuilder suite uses a reader thread,
+and experiment 10 uses a separate reader process for the composite file.
 
 ## Swift Light experiments
 
@@ -508,32 +520,26 @@ in the other mode and run it again; each run reports one mode. A run executes
 10,000 cases against the live cluster, in a seeded random order: 80% touch data
 (half writing a file, half deleting one written earlier) and 20% touch the ring
 (half adding a data server, half removing one). A membership change is a
-rebalance, so it writes the ring once per vnode point -- 100 ring writes per add
-or remove at the default vnode count. The ring is churned on a private copy, so
+rebalance: it saves the target ring once, then saves the live ring once per
+batch of 50 vnode points -- three ring writes per add or remove at the default
+100 vnodes. The ring is churned on a private copy, so
 the deployed ring and every object it placed are left alone.
 
 **Runtime:** roughly 20 minutes per mode at the defaults, because the ring cases
 dominate; `--operations 200` is a smoke test rather than a result.
-
-**Short version:** `experiments/swift_light/exp0_atomic_overhead_simplified.py`
-runs the same two write paths with 200 saves instead of 10,000 cases — 50 file
-saves, one node join (100 ring saves), then 50 more file saves — and finishes in
-about two seconds per mode. It takes the same `--mode`, `--json` and `--ring`
-flags and prints the same table, but with a single membership change it reports
-one sample of the ring write path rather than an average. Use it to check that
-the overhead exists; use the full script for numbers to quote.
 
 **Expected result:** a table of cases, failures, seconds, ms/case, std dev,
 p50/p95/p99 and cases/second; the ring writes and the cost of one; and
 `every case succeeded`, with exit `0`. The std dev column is the sample
 standard deviation of the per-case times, so a gap between the two modes is
 only worth quoting when it is larger than that spread. Atomic mode should read
-slower in every row. For scale, one 200-case pair on the development machine
-put atomic about 10% above non-atomic per file write, 35% per delete, and
-15-23% per membership change -- a smoke-test comparison, not a result to quote.
+slower in every row except deletes, which are a plain unlink in both modes.
+For scale, one 200-case pair on the development machine put atomic about 10%
+above non-atomic per file write and 15-23% per membership change, with the
+delete row level -- a smoke-test comparison, not a result to quote.
 
-Experiment 0 needs no input files and starts and stops its own cluster;
-experiments 1 and 2 below use `SwiftLightFiles/Hello.txt` and the object path
+Experiment 0 needs no input files, but the cluster must already be deployed
+in the mode `--mode` names; experiments 1 and 2 below use `SwiftLightFiles/Hello.txt` and the object path
 `MyTxtFiles/Hello.txt`, uploading before downloading, under the same account.
 
 ### Experiment 1: upload and verify replicas
@@ -602,8 +608,8 @@ atomic guarantees must fail there. The crash suite performs a real hard kill --
 mid-write, before the rename, and after it, then reopens the target and retries.
 
 **Runtime:** normally under 15 seconds. **Expected result:** under `atomic`,
-`Ran 60 tests`, `OK`, `[exp3] OK` and `RESULT: PASS` with exit `0`; under
-`non_atomic`, the same 60 tests with `9 failures` and `RESULT: FAIL` with exit
+`Ran 62 tests`, `OK`, `[exp3] OK` and `RESULT: PASS` with exit `0`; under
+`non_atomic`, the same 62 tests with `9 failures` and `RESULT: FAIL` with exit
 `1` -- those nine are the point of the run, not a regression.
 
 ### Experiment 4: run the service integration test suite
@@ -676,3 +682,59 @@ acknowledged writes, is not measured here: it needs concurrent load.
 timing table with a `PASS` per row, `Ran 2 tests`, `OK`, `[exp5] OK`, and
 `RESULT: PASS`, with exit `0`. Exit `1` means a p95 went over budget or a case
 failed, and `77` means the suite could not be attempted.
+
+### Experiment 6: membership changes that move real objects
+
+**Claim tested:** with real object transfers, preparing the next ring on a
+background thread while the objects move removes most of the time atomic saves
+add to the main thread's ring saves.
+
+The experiment is run three times: non-atomic, sequential atomic (the ring
+implementation before the optimization commit `6670724`) and parallel atomic
+(the current code). The current sources run the first and last:
+
+```bash
+python3 src/swift_light/deploy.py up non_atomic
+python3 experiments/swift_light/exp6_migration_overhead.py --mode non_atomic --json direct.json
+python3 src/swift_light/deploy.py down
+
+python3 src/swift_light/deploy.py up atomic
+python3 experiments/swift_light/exp6_migration_overhead.py --mode atomic --json parallel.json
+python3 src/swift_light/deploy.py down
+```
+
+For the sequential run, build a copy of the sources with the ring from `62d12c1`
+and run the same commands from that copy, as described in the
+[Swift Light design document](../docs/design-document-swift-light.md#experiment-6-a-membership-change-that-moves-real-objects).
+
+All 30 cases (the default) are membership changes -- 15 joins and 15 leaves,
+alternating -- and each one is a real rebalance: the arriving server is a real
+`DataHTTPServer` this script starts on a fixed port (`--join-port`, 9100 by
+default), the copies are real HTTP between real stores, and the ring is churned
+on a private copy (`bench_ring.json`) so the deployed ring keeps serving the
+cluster. Objects to move are seeded through the shipped client at fixed keys
+before anything is timed and deleted afterwards. Do not push to the cluster
+while it runs: a migration holds the write lock on every node it touches.
+
+The port is fixed because the ring hashes the node's URL: an OS-picked port
+would move a different number of objects on every run. If 9100 is taken, pass
+`--join-port PORT` with a free port, and the same value to every run.
+
+A change moves every object in the arcs it disturbs, not only the ones this
+script seeds, so a cluster still holding earlier runs' objects reports more
+copies per change. All runs should report the same copy count for the same
+cluster contents. `--cases 10 --objects 20` is a few-minute smoke test.
+
+**Runtime:** about 10 minutes per run at the defaults.
+
+**Expected result:** the two-row table (cases, failed, seconds, ms/case, std
+dev, p50/p95/p99, cases/s), a `data movement` line with the objects copied and
+released per change, a `ring saves` line (total, ms per change, ms per ring
+write), and `every case succeeded`, with exit `0`.
+
+The `ring saves` line times the target save and the main-thread calls that save
+or install each batch. In parallel atomic mode a batch writes `ring.json.temp`
+on a background thread while the copies run, so that write is not counted; the
+target write is not overlapped with anything and is counted in full. In the
+design document's run, the mean ring-save time per membership change was
+22.0 ms non-atomic, 39.7 ms sequential atomic and 21.7 ms parallel atomic.
