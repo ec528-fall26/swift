@@ -1,8 +1,5 @@
 # Design Document
 
-*Due in the `demo-2` branch, updated for `demo-3` and `final-demo`.
-**The TA will run this document.** If they cannot follow it, you lose the points.*
-
 ## 1. Architecture
 
 Our project addresses a reliability issue in OpenStack Swift's RingBuilder save operation. Previously, `RingBuilder.save()` wrote serialized data directly to the existing builder file. If an error occurred during serialization, the file could be left partially written or corrupted. We modified the `save()` method in `swift/common/ring/builder.py` to use a temporary-file-based
@@ -20,9 +17,11 @@ The updated implementation performs the following steps:
 
 3. **File synchronization:** The implementation calls `flush()` and `os.fsync()` before closing the temporary file.
 
-4. **Atomic replacement:** Swift's `renamer()` helper replaces the destination builder file with the completed temporary file, using `fsync=True`.
+4. **File permissions:** After closing the temporary file, the builder reads the destination's mode with `os.stat()` and `stat.S_IMODE()` and applies it to the temporary file with `os.chmod()`. A first save skips this step when the destination does not exist.
 
-5. **Failure handling:** Steps 1–4 run inside one `try` block, so an exception at any of them, including a failed rename, is handled the same way: the implementation attempts to remove the temporary file, resets a builder ID that was newly assigned during the failed save to `None`, and re-raises the original exception.
+5. **Atomic replacement:** Swift's `renamer()` helper replaces the destination builder file with the completed temporary file, using `fsync=True`.
+
+6. **Failure handling:** Steps 1–5 run inside one `try` block. On failure the implementation attempts to remove the temporary file, resets a newly assigned builder ID to `None`, and re-raises the original exception.
 
 ### Architecture Diagram
 ![RingBuilder Atomic Save Architecture](Pictures/ringbuilder-architecture.png)
@@ -40,8 +39,8 @@ through left an empty or truncated JSON file, and the next
 ring data"*. A reader running during a save could see the same partial state.
 
 Compared with upstream Swift, the module changes in two places: it imports
-`NamedTemporaryFile` from `tempfile` and `renamer` from `swift.common.utils`,
-and `save()` is rewritten. Nothing else in the composite builder changes.
+`stat`, `NamedTemporaryFile` from `tempfile` and `renamer` from
+`swift.common.utils`, and `save()` is rewritten. Nothing else in the composite builder changes.
 
 ### Implemented Composite Save Process
 
@@ -57,9 +56,11 @@ The updated `CompositeRingBuilder.save()` performs the following steps:
 
 5. **Serialization and synchronization:** the metadata is written with `json.dump()`, then `flush()` and `os.fsync()` are called before the temporary file is closed.
 
-6. **Atomic replacement:** `renamer()` replaces the destination with the completed temporary file, using `fsync=True` to sync the containing directory.
+6. **File permissions:** The temporary file takes the existing composite file's mode, if there is one.
 
-7. **Failure handling:** if an exception occurs, the temporary file is removed (ignoring an `OSError` from the removal itself) and the original exception is re-raised.
+7. **Atomic replacement:** `renamer()` replaces the destination with the completed temporary file, using `fsync=True` to sync the containing directory.
+
+8. **Failure handling:** If an exception occurs, the temporary file is removed (ignoring an `OSError` from the removal itself) and the original exception is re-raised.
 
 ## 2. Design decisions
 
@@ -121,41 +122,51 @@ each save gets a unique temporary file in the destination's directory, named
 with the destination as a prefix. `delete=False` keeps the file after it is
 closed so `renamer()` can install it.
 
-### Composite Builder: File Permissions
+### Both Builders: File Permissions
 
-`NamedTemporaryFile` creates files with mode `0600`, and the rename installs
-that mode, so a saved composite file is readable only by its owner even if the
-previous file was, for example, `0644`. We accept this narrowing: the composite
-metadata is read by `swift-ring-composer`, normally as the same user. A save
-never makes the file more permissive, which experiment 11 checks.
+`NamedTemporaryFile` creates a file with mode `0600` or more restrictive
+permissions under the process umask. Renaming it over a builder with mode
+`0640` would leave the group unable to read the builder. Both save methods
+copy the existing mode to the temporary file before calling `renamer()`.
+
+Only `FileNotFoundError` from the destination's `os.stat()` is treated as a
+first save. Any other error reading the mode, or an error applying it with
+`os.chmod()`, stops the save before replacement. The old file stays in place
+and the original error is raised even if temporary-file cleanup fails.
+Experiments 3 and 8 cover these failures. Experiments 11 and 13 check the
+mode after repeated updates and the permissions on a first save. They do
+not check ownership or ACLs.
 
 ### Remaining Limitations
 
 The patches improve failure safety for individual RingBuilder saves and for
 composite-builder metadata saves, but they do not establish complete
-concurrent-save isolation between multiple writers. Experiments 2–4 focus on
-process interruption, exception handling, and durability ordering for individual
-RingBuilder saves; experiments 5–11 do the same for composite-builder saves and
-add path, repetition, concurrent-reader, and permission checks. Multiple
-concurrent writers and power loss remain outside the scope of these experiments.
+concurrent-save isolation between multiple writers. Experiments 1–4, 12 and
+13 cover individual builders. Experiments 5–11 cover composite builders.
+Multiple concurrent writers and power loss remain outside the scope of
+these experiments.
 
 ## 3. Setup
 
 ### Setup on a new machine
 
-The whole environment is built by one script. On a clean Ubuntu 24.04 machine:
+On a clean Ubuntu 24.04 machine, clone the course repository and the Swift
+fork side by side. The standalone experiments are in the course repository.
+The implementation and unit tests are on `bug/1693149` in the Swift fork.
 
 ```bash
-git clone https://github.com/HankWang05/EC528_swift
+git clone -b FinalDemo_Optimization https://github.com/ec528-fall26/swift.git
+git clone -b bug/1693149 https://github.com/HankWang05/EC528_swift.git
 cd EC528_swift
-git switch demo3bugs
+mkdir -p experiments
+cp ../swift/experiments/bug_fix/*.py ../swift/experiments/bug_fix/setup.sh experiments/
 bash experiments/setup.sh
 ```
 
-The experiment scripts and `setup.sh` are on the `demo3bugs` branch of
-`EC528_swift`, in its `experiments/` directory. The copies in this course
-repository's `experiments/bug_fix/` are identical and are included for
-submission.
+The setup script looks for Swift's requirements and unit tests one directory
+above the script. The copy puts the runners beside the checkout they test.
+Use a fresh checkout for this procedure. Keep the prepared SAIO checkout
+separate, since it has its own experiment scripts.
 
 What the script does
 
@@ -192,56 +203,33 @@ AWS project. This can be done by clicking `Connect using SSH` in the LightSail d
 
 ### Background information
 
-Our swift repo has three branches: `master`, `bugfix`, and `demo3bugs`. `master` has the unmodified version of swift, `bugfix`
-has our RingBuilder fix, and `demo3bugs` adds the composite-builder fix on top of the RingBuilder fix.
-
-The experiment scripts (experiments 0–11) are on `demo3bugs` only; `master` and
-`bugfix` contain the Swift code but no `experiments/` directory. Run every
-experiment from a `demo3bugs` checkout and choose the implementation under test
-with `--swift-src`. Every experiment passes on `demo3bugs`.
-
-Checking out `demo3bugs`
+Run experiments 0–13 from the `EC528_swift` checkout prepared in section 3.
+The commands below use `--swift-src "$PWD"` to select the implementation
+submitted in [OpenDev change 1017887](https://review.opendev.org/c/openstack/swift/+/1017887).
+On LightSail, check the branch and the scripts before running the commands:
 
 ```bash
-git checkout demo3bugs
+cd /home/ubuntu/EC528_swift
+git branch --show-current
+ls experiments/exp12_save_edge_cases.py experiments/exp13_save_file_mode.py
+source .venv/bin/activate
 ```
 
-To compare with the other branches, add them as separate worktrees next to the
-`demo3bugs` checkout. This does not switch the current checkout:
+To compare the same experiment before and after the fix, make a worktree
+at the parent of the first atomic-save commit in the fork:
 
 ```bash
-git worktree add ../EC528_swift-master master
-git worktree add ../EC528_swift-bugfix bugfix
-```
-
-Then run the same script against each tree, for example:
-
-```bash
-python3 experiments/exp2_interrupted_save.py --swift-src ../EC528_swift-master
-python3 experiments/exp2_interrupted_save.py --swift-src ../EC528_swift-bugfix
+git worktree add --detach ../EC528_swift-before efb6e6882^
+python3 experiments/exp2_interrupted_save.py --swift-src ../EC528_swift-before
 python3 experiments/exp2_interrupted_save.py --swift-src "$PWD"
-```
-
-We recommend running experiments 2–4 against all three trees to best visualize
-the comparison. Against `master`, experiments 2–4 are expected to **fail**;
-against `bugfix` and `demo3bugs`, they are expected to **pass**. Experiment 1
-runs `TestRingBuilder.test_save_partial_dump_does_nothing`, which was added with
-the fix and is not on `master`, so against `master` it reports exit `77`
-(`SKIP (test not found)`) rather than a failure; it passes on `bugfix` and
-`demo3bugs`.
-
-The composite experiments compare the same way, against `master` and
-`demo3bugs` (`bugfix` does not contain the composite fix). Against `master`,
-experiments 6–10 are expected to **fail**; experiments 5 and 11 pass on both,
-because they check behavior the fix must keep.
-
-```bash
-python3 experiments/exp6_composite_partial_dump.py --swift-src ../EC528_swift-master
+python3 experiments/exp6_composite_partial_dump.py --swift-src ../EC528_swift-before
 python3 experiments/exp6_composite_partial_dump.py --swift-src "$PWD"
 ```
 
-The worktrees can be removed afterwards with `git worktree remove ../EC528_swift-master`
-and `git worktree remove ../EC528_swift-bugfix`.
+The original saves can truncate the destination. Experiments 2 and 6 are
+expected to fail there and pass with the patch. Experiment 1 selects a test
+added by the patch, so the original tree reports exit `77` (test not found).
+The integrated SAIO procedure below uses a separate `demo3fixed` checkout.
 
 ### Experiment 0: Running all unit tests
 
@@ -285,7 +273,7 @@ We compare named failures across revisions and inspect pytest output because the
 | Supports | An injected partial-pickle failure preserves the previous individual-builder file and leaves it loadable. This does not kill a process or exercise composite metadata or ring-position lookups. |
 | Command | `python3 experiments/exp1_run_partial_dump_test.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; the existing runner selects exactly `TestRingBuilder.test_save_partial_dump_does_nothing`. |
-| Expected output | After the fix (`bugfix`, `demo3bugs`): the test passes with exit `0`. Against `master`, the test does not exist, so the runner reports `SKIP (test not found)` with exit `77`. |
+| Expected output | On `bug/1693149` the test passes with exit `0`. The original tree reports `SKIP (test not found)` with exit `77`. |
 
 ```bash
 cd /path/to/EC528_swift
@@ -357,16 +345,17 @@ require impossible exception cleanup after `SIGKILL`.
 
 | | |
 | --- | --- |
-| Supports | Before replacement, handled serialization, explicit-flush, file-sync, and replacement failures preserve the old builder, propagate the injected error, and remove the attempt's temporary file. A failed first save restores an unpersisted ID. |
+| Supports | Before replacement, handled serialization, explicit-flush, file-sync, `stat`, `chmod`, and replacement failures preserve the old builder, propagate the injected error, and remove the attempt's temporary file. A failed first save restores an unpersisted ID. |
 | Command | `python3 experiments/exp3_save_failure_cleanup.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; 90-second default worker deadline. |
-| Expected output | Five named tests, followed by `Ran 5 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
+| Expected output | Nine named tests, followed by `Ran 9 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
 
-Each failure is injected into the real save method while attempting a changed
-builder version. The checks require the exact injected exception, byte-identical
-old contents, successful reload and partition-device lookups, and no additional
-files left after the attempt. The fifth check fails an initial save and verifies
-that neither a destination nor a temporary file remains and the new ID is reset.
+The failure checks cover serialization, explicit flush, file sync, reading
+and applying the mode, and replacement. Each checks that the previous file
+is unchanged and still loads. A failed first save resets the unpersisted ID.
+The last two checks inject a cleanup error and retry a failed save. If
+cleanup itself fails, the temporary file may remain and the caller must
+still receive the original error.
 
 This covers errors handled by the `except Exception` path. It does not require
 rollback after rename has already committed a replacement or cleanup following
@@ -455,7 +444,7 @@ not accepted as proof of the complete protocol.
 | Supports | Upstream's composite builder tests still pass after the change: compose, save, load, the persisted metadata format, relative-path saving, save errors, and the cooperative builder. Regression evidence only; no upstream test interrupts a save. |
 | Command | `python3 experiments/exp5_composite_unittests.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; 600-second default timeout. |
-| Expected output | A banner per phase — `environment`, `swift checkout`, `dependencies`, then pytest's own summary — ending in `58 passed` (upstream's 43 tests plus the 15 composite atomic-save unit tests described below), a `result` block, and `RESULT: PASS`. |
+| Expected output | The environment, Swift checkout and dependency checks, followed by the pytest summary for the composite builder module, a `result` block and `RESULT: PASS`. |
 
 The runner executes `test/unit/common/ring/test_composite_builder.py` and nothing
 else. An import or collection error in `composite_builder.py` is reported as
@@ -578,15 +567,15 @@ the other points; those are failed checks.
 
 | | |
 | --- | --- |
-| Supports | Before replacement, handled serialization, explicit-flush, file-sync, and replacement failures preserve the old composite file, propagate the injected error, and remove the attempt's temporary file. A failed first save creates no file, a failing cleanup does not mask the original error, an uncomposed save is rejected without touching the file, and a retry succeeds. |
+| Supports | Before replacement, handled serialization, explicit-flush, file-sync, `stat`, `chmod`, and replacement failures preserve the old composite file, propagate the injected error, and remove the attempt's temporary file. A failed first save creates no file, a failing cleanup does not mask the original error, an uncomposed save is rejected without touching the file, and a retry succeeds. |
 | Command | `python3 experiments/exp8_composite_save_failure_cleanup.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; 90-second default worker deadline. |
-| Expected output | Eight named tests, followed by `Ran 8 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
+| Expected output | Ten named tests, followed by `Ran 10 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
 
-Each failure is injected into the real save method while attempting a changed
-composite version. The checks require the exact injected exception,
-byte-identical old contents, successful reload and composition, and no
-additional files left after the attempt.
+The mode checks fail `os.stat()` and `os.chmod()` separately. In both cases
+the old composite file must remain byte-identical, load and compose as
+before, and the temporary file must be removed. A separate check fails
+cleanup itself and verifies that the original exception reaches the caller.
 
 This covers errors handled by the `except Exception` path. It does not require
 rollback after rename has already committed a replacement or cleanup following
@@ -670,10 +659,10 @@ fails with "save opened the live composite file for writing".
 
 | | |
 | --- | --- |
-| Supports | A save given a bare file name works in the current directory and records an absolute `saved_path`; a save to a new directory leaves the original untouched; repeated saves leave no temporary files; the persisted format is unchanged; and a concurrent reader never sees a partial file. |
+| Supports | A stale temporary file does not block a save. Readers see the old version before the rename and the new one afterwards. A save given a bare file name works in the current directory and records an absolute `saved_path`; a save to a new directory leaves the original untouched; repeated saves leave no temporary files; the persisted format is unchanged; and a concurrent reader never sees a partial file. |
 | Command | `python3 experiments/exp10_composite_save_edge_cases.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; 90-second default worker deadline. |
-| Expected output | Five named tests, the reader's load count across 200 saves, `Ran 5 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
+| Expected output | Seven named tests, the reader's load count across 200 saves, `Ran 7 tests`, `OK`, and `RESULT: PASS` when the checks pass. These are the expected successful results for the patched implementation. |
 
 The concurrent-reader test starts a separate process that loads the composite
 continuously while the parent performs 200 saves; every load must succeed and
@@ -706,19 +695,19 @@ echo "exit=$?"
 A passing run ends with `exit=0`. One writer is used; multiple concurrent
 writers are not tested.
 
-### Experiment 11: composite saves never make the file more permissive
+### Experiment 11: composite saves preserve the existing file mode
 
 | | |
 | --- | --- |
-| Supports | An update may keep or remove the composite file's permissions but never adds any, and a first save does not exceed an ordinary file's mode under the current umask. |
+| Supports | An update keeps the exact permission bits of the existing composite file. A first save grants no more access than an ordinary file created under the same umask. |
 | Command | `python3 experiments/exp11_composite_save_file_mode.py --swift-src "$PWD"` |
 | Expected runtime | Normally seconds; 90-second default worker deadline. |
-| Expected output | The mode after each update and after a first save, `Ran 2 tests`, `OK`, and `RESULT: PASS` when the checks pass. |
+| Expected output | Two named tests, followed by `Ran 2 tests`, `OK`, and `RESULT: PASS` when the checks pass. |
 
-The update test starts from each of `0600`, `0640`, `0644`, `0660`, and `0664`.
-The first-save test compares the saved file with one created by a plain `open()`
-in the same directory. The patched save produces `0600`, the narrowing described
-in [Composite Builder: File Permissions](#composite-builder-file-permissions).
+The update test saves three times at each of `0600`, `0640`, `0644`, `0660`,
+and `0664`. After each save it checks the exact mode and reloads the new
+version. The first-save test compares the file with a plain file created
+in the same directory under umask `0022`.
 
 #### How to run the experiment
 
@@ -745,22 +734,91 @@ echo "exit=$?"
 A passing run ends with `exit=0`. Only the final file's permission bits are
 checked, not ownership or ACLs.
 
+### Experiment 12: individual builder paths, repeated saves, and concurrent readers
+
+| | |
+| --- | --- |
+| Supports | A stale temporary file does not block a save. Relative paths work, repeated saves leave no temporary files, and saving to a new path leaves the original untouched. |
+| Command | `python3 experiments/exp12_save_edge_cases.py --swift-src "$PWD"` |
+| Expected runtime | Normally seconds, with a 90-second default worker deadline. |
+| Expected output | Seven named tests, followed by `Ran 7 tests`, `OK`, and `RESULT: PASS` when the checks pass. |
+
+The reader checks on either side of the rename must see the old and new
+versions respectively. A second reader runs concurrently with 20 saves.
+The format check reads a protocol 2 pickle, compares it with `to_dict()`
+and checks that there are no trailing bytes.
+
+#### How to run the experiment
+
+```bash
+cd /path/to/EC528_swift
+source .venv/bin/activate
+python3 experiments/exp12_save_edge_cases.py --swift-src "$PWD"
+echo "exit=$?"
+```
+
+#### In the team's LightSail instance
+
+```bash
+cd /home/ubuntu/EC528_swift
+source .venv/bin/activate
+python3 experiments/exp12_save_edge_cases.py \
+    --swift-src "$PWD" \
+    --results-json exp12-save-edge-cases.json \
+    --timeout 90
+echo "exit=$?"
+```
+
+### Experiment 13: individual builder saves preserve the existing file mode
+
+| | |
+| --- | --- |
+| Supports | An update preserves the exact mode, the builder ID and the new version. A first save respects the process umask. |
+| Command | `python3 experiments/exp13_save_file_mode.py --swift-src "$PWD"` |
+| Expected runtime | Normally seconds, with a 90-second default worker deadline. |
+| Expected output | Two named tests, followed by `Ran 2 tests`, `OK`, and `RESULT: PASS` when the checks pass. |
+
+As in experiment 11, the update test makes three saves at each of `0600`,
+`0640`, `0644`, `0660`, and `0664`. The first-save test uses umasks `0022`,
+`0077`, and `0277`. Each new file must grant no permissions outside
+`0666 & ~umask`.
+
+#### How to run the experiment
+
+```bash
+cd /path/to/EC528_swift
+source .venv/bin/activate
+python3 experiments/exp13_save_file_mode.py --swift-src "$PWD"
+echo "exit=$?"
+```
+
+#### In the team's LightSail instance
+
+```bash
+cd /home/ubuntu/EC528_swift
+source .venv/bin/activate
+python3 experiments/exp13_save_file_mode.py \
+    --swift-src "$PWD" \
+    --results-json exp13-save-file-mode.json \
+    --timeout 90
+echo "exit=$?"
+```
+
 ### Atomic-save unit tests in Swift's test suite
 
-The checks from the experiments are also part of Swift's own unit suite, so they
-run with every change in Swift's CI. They live beside the existing save tests:
+The patch adds 35 tests to Swift's own unit suite. The two classes also
+contain three existing save tests, including the revised `test_save`.
 
 | File | Class | Tests |
 | --- | --- | --- |
-| `test/unit/common/ring/test_builder.py` | `TestRingBuilder` | 12 save tests: `test_save`, `test_save_load`, `test_save_partial_dump_does_nothing`, explicit-flush, `fsync`, rename, and failed-first-save failures, a failing cleanup, the durability order, a stale temporary file, a bare relative path, and repeated saves. |
-| `test/unit/common/ring/test_composite_builder.py` | `TestCompositeRingBuilder` | 15 new tests: partial serialization, explicit-flush, `fsync`, rename, and failed-first-save failures, a failing cleanup, a retry after failure, the durability order, readers seeing the old or new file across the rename, a stale temporary file, a new path, repeated saves, and two permission checks. |
+| `test/unit/common/ring/test_builder.py` | `TestRingBuilder` | 21 save tests, 19 new. They cover partial serialization, flush, file sync, rename, first-save ID reset, cleanup failure, retry, durability order, stale files, relative and new paths, repeated saves, readers across the rename, a concurrent reader, pickle format and the four permission checks below. |
+| `test/unit/common/ring/test_composite_builder.py` | `TestCompositeRingBuilder` | 17 save tests, 16 new. They cover partial JSON serialization, flush, file sync, rename, a failed first save, cleanup failure, retry, durability order, readers across the rename, stale files, a new path, repeated saves and the four permission checks below. |
 
-Each test injects one failure with `mock.patch` around the real
-`NamedTemporaryFile`, `os.fsync`, and `os.rename`, then checks the exact error,
-byte-identical old contents, successful loading and placement, and that no
-temporary file is left. The kill and concurrent-reader experiments are
-represented by deterministic checks of the on-disk state at each step: a process
-killed at that step would leave the same state.
+Both classes run `test_save_does_not_change_file_mode` and
+`test_first_save_mode_within_umask`. The other two permission tests,
+`test_save_stat_failure` and `test_save_chmod_failure`, check that an error
+before replacement leaves the previous file intact. The command below
+also selects the existing `TestCooperativeRingBuilder.test_save_then_load`.
 
 ```bash
 cd /home/ubuntu/EC528_swift
@@ -774,12 +832,28 @@ flake8 swift/common/ring/builder.py swift/common/ring/composite_builder.py \
 | | |
 | --- | --- |
 | Expected runtime | A few seconds. |
-| Expected output | 28 save tests, each `PASSED`, and no flake8 output. |
+| Expected output | 39 save tests, each `PASSED`, and no flake8 output. |
 
-The experiments remain the evidence for real process kills, real concurrent
-readers, and before/after comparisons against other checkouts.
+Experiments 2 and 7 kill the writer in a separate process. Experiments
+10 and 12 exercise concurrent readers during repeated saves.
 
-### Experiment 12 and integrated SAIO atomic-save validation
+#### Additional option: run only the added tests
+
+`run_swift_tests.py` runs only the tests we added to Swift's unit suite for
+`RingBuilder` and `CompositeRingBuilder`, without selecting tests by name:
+
+```bash
+cd EC528_swift
+source .venv/bin/activate
+python3 run_swift_tests.py
+```
+
+### Integrated SAIO atomic-save validation
+
+The SAIO runner on `demo3fixed` numbers its topology-change check as
+experiment 12 (`exp12_topology_change_atomic_save.py`). This number is
+local to the SAIO checkout. The standalone experiment 12 above runs
+`exp12_save_edge_cases.py`. Keep the two sets of scripts separate.
 
 | | |
 | --- | --- |
@@ -788,7 +862,7 @@ readers, and before/after comparisons against other checkouts.
 | Expected runtime | Approximately 25 minutes of sustained traffic across five cases, plus dataset seeding, final verification, and cleanup. This is a duration target, not a hard wall-clock limit. |
 | Expected output | Per-case experiment verdicts, followed by separate `ATOMIC-SAVE CHECKS`, `BACKGROUND TRAFFIC`, and `CLEANUP` summaries, an exit code, and the report location. `INCOMPLETE` means required execution or overlap evidence was not established; it is not a failed atomic-save assertion and is not a verified pass. |
 
-#### Experiment 12: additional purpose
+#### SAIO experiment 12: topology changes
 
 `exp12_topology_change_atomic_save.py` adds a topology-change scenario to the
 save-path validation. Its purpose is to cover saving changed topology state,
@@ -805,7 +879,11 @@ SAIO rings or establish correctness during live rebalance or object migration.
 #### Prerequisites
 
 Run the SAIO experiments on the team's Ubuntu-SAIO Lightsail instance,
-using the `demo3fixed` branch. Ubuntu-SAIO contains the prepared local Swift
+using the `demo3fixed` branch. `demo3fixed` contains the temporary-file,
+`fsync` and `renamer()` save for both builders but predates the file-mode
+preservation described in sections 1 and 2. The integrated run therefore
+validates the atomic-replacement protocol under load, not mode preservation;
+experiments 3, 8, 11 and 13 on `bug/1693149` cover that. Ubuntu-SAIO contains the prepared local Swift
 deployment and mounted SAIO storage used by the integrated runner.
 The separate SwiftBugFix instance is not used for this procedure.
 
@@ -935,15 +1013,18 @@ coverage as either an assertion failure or a verified pass.
 
 ## 5. Claims and limitations
 
-Experiment 2 tests process interruption before and after replacement. Experiment 3 tests handled failures, preservation of the previous builder, and temporary-file cleanup. Experiment 4 checks the durability operation order. Experiments 5–11 test the composite-builder fix: experiment 5 runs upstream's composite unit tests, experiments 6–9 repeat the partial-serialization, process-interruption, handled-failure, and durability-order checks for the composite file, experiment 10 covers relative and new paths, repeated saves, the persisted format, and a concurrent reader, and experiment 11 checks file permissions. These experiments do not test multiple concurrent writers, actual power loss, or performance.
+Experiments 1–4 and 6–9 check partial writes, interruption, handled
+failures and durability order for the two builders. Experiments 10 and
+12 check paths, repeated saves, file formats and concurrent reads.
+Experiments 11 and 13 check exact mode preservation on updates and
+the permissions granted on a first save. These checks do not cover
+multiple concurrent writers, power loss, ownership, ACLs or performance.
 
-Validation status: experiments 0–11 have been run on the team's Ubuntu LightSail
-instance from the `demo3bugs` checkout, and all of them pass on `demo3bugs`,
-which contains both fixes. Run with `--swift-src` against separate worktrees,
-experiments 2–4 pass against `bugfix` and fail against `master`, and experiment 1
-passes against `bugfix` and reports `SKIP (test not found)` against `master`.
-The 28 atomic-save unit tests pass on `demo3bugs`, and the changed files pass
-flake8.
+Experiments 0–13 were run on the team's LightSail instance with the
+expanded standalone scripts against the implementation on `bug/1693149`.
+Every experiment produced the expected output given above. The 39 save
+unit tests all passed with no flake8 output, and the integrated SAIO run
+on `demo3fixed` passed all of its atomic-save checks.
 
 ### Objectives
 
@@ -951,10 +1032,11 @@ Every bug-fix objective from the [design proposal](design-proposal.md) is comple
 
 | Objective | Status | Evidence |
 | --- | --- | --- |
-| Make `RingBuilder.save()` atomic | Done | Section 1; experiments 1–4; `TestRingBuilder` save tests |
+| Make `RingBuilder.save()` atomic | Done | Section 1; experiments 1–4, 12 and 13; `TestRingBuilder` save tests |
 | Make `CompositeRingBuilder.save()` atomic | Done | Section 1; experiments 5–11; `TestCompositeRingBuilder` save tests |
 | After an interrupted save, the last valid file is unchanged, loads, and supports ring position lookups | Done | Experiments 1, 2, 6, 7 |
-| Protect the file at every failure point: serialization, flush, `fsync`, and replacement | Done | Experiments 3, 8; unit tests |
+| Protect the file at every failure point: serialization, flush, `fsync`, `stat`, `chmod` and replacement | Done | Experiments 3, 8; unit tests |
 | Handle temporary files from failed saves; a stale temporary file must not block a save | Done | Experiments 2, 3, 7, 8, 10; unit tests |
 | Give concurrent saves distinct temporary names | Done | `NamedTemporaryFile` in both saves (section 2) |
-| Run Swift's existing suite together with new atomic-save tests | Done | Experiments 0, 5; 28 save tests added to Swift's unit suite |
+| Preserve existing file modes and handle permission errors | Done | Experiments 3, 8, 11 and 13 |
+| Run Swift's existing suite together with new atomic-save tests | Done | Experiments 0, 5 and the 35 new tests in Swift's unit suite |
